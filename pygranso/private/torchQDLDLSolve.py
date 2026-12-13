@@ -19,6 +19,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from pygranso.private.torchCSC import as_array
 from pygranso.private.torchKKTForm import csc_pinv, csc_symperm, form_KKT, permute_KKT
 from pygranso.private.torchLinearSolve import (
     LinearSolveDiagnostics,
@@ -26,7 +27,31 @@ from pygranso.private.torchLinearSolve import (
     _validate_rhs,
 )
 from pygranso.private.torchQDLDL import ldl_solve, qdldl_etree, qdldl_factor
+from pygranso.private import torchADMMKernel
+from pygranso.private import torchQDLDLDevice as device_programs
 from pygranso.private.torchQDLDLDevice import FactorProgram, SolveProgram
+
+try:
+    # The same loops as torchQDLDL, compiled.  Numba is optional.
+    from pygranso.private import torchQDLDLCompiled as compiled_loops
+except ImportError:
+    compiled_loops = None
+
+# With Numba installed, float64 values on the CPU path use the compiled copy of
+# the loops of torchQDLDL.  False keeps the interpreted loops; the results are
+# the same bits.
+COMPILED_LOOPS = True
+
+# With the compiled loops in use, one ADMM iteration (right-hand side, solve,
+# relaxation, projection, dual update) runs as one compiled function.  False
+# keeps the separate tensor operations of torchOSQP; the results are the same
+# bits.
+COMPILED_STEP = True
+
+# The iterations between two info updates run in one call of the compiled
+# iteration.  False runs them one call at a time; the results are the same
+# bits.
+COMPILED_BATCH = True
 
 # Test hook: use the tensor programs of torchQDLDLDevice for CPU tensors too.
 # CUDA tensors always use them, so their values stay on the GPU.
@@ -39,10 +64,25 @@ SYMBOLIC_CACHE_SIZE = 4
 _SYMBOLIC_CACHE = []
 
 
+# CUDA: the iterations between two info updates run as kernels with one read
+# of two flags at the end (torchADMMKernel), when the triangular solve runs as
+# a kernel too.  ``False`` keeps the tensor operations of torchOSQP.
+FUSED_ADMM = True
+
+# CPU path: the AMD ordering and the elimination tree of a KKT pattern, shared
+# between solvers.  Both are functions of the pattern alone (integers), so a
+# second workspace with the same pattern gets the ordering the first one
+# computed.  Entries are immutable; ``CPU_SYMBOLIC_CACHE = False`` turns the
+# sharing off.
+CPU_SYMBOLIC_CACHE = True
+_CPU_SYMBOLIC_CACHE = []
+
+
 def clear_symbolic_cache() -> None:
     """Release the shared pattern-only setups (and their device memory)."""
 
     _SYMBOLIC_CACHE.clear()
+    _CPU_SYMBOLIC_CACHE.clear()
 
 
 class _QDLDLNumericError(TorchLinearSolveError):
@@ -100,12 +140,14 @@ class QDLDLSolver:
     def clear(self) -> None:
         self._matrix = None
         self._factors = None
+        self._arrays = None
         self._info = 0
         self.positive_d_count = None
 
     def invalidate(self) -> None:
         """Retain the attempted KKT but require a rebuild before using it."""
         self._factors = None
+        self._arrays = None
         self._info = 1
 
     def reset(self) -> None:
@@ -159,7 +201,21 @@ class QDLDLSolver:
             P_csc, A_csc, 0, sigma_value, param2, sigma_value, return_maps=False
         )
         symbolic_key = (n, m, tuple(KKT["p"]), tuple(KKT["i"]))
+        shared = None
         if self._symbolic_key != symbolic_key or self._perm is None:
+            if CPU_SYMBOLIC_CACHE:
+                for position, entry in enumerate(_CPU_SYMBOLIC_CACHE):
+                    if entry[0] == symbolic_key:
+                        shared = entry
+                        _CPU_SYMBOLIC_CACHE.insert(0, _CPU_SYMBOLIC_CACHE.pop(position))
+                        break
+        if shared is not None:
+            # The ordering another solver computed for this pattern.
+            self._symbolic_key = symbolic_key
+            self._perm = list(shared[1])
+            self._pinv = csc_pinv(self._perm)
+            permuted = csc_symperm(KKT, self._pinv, None, 1)
+        elif self._symbolic_key != symbolic_key or self._perm is None:
             # permute_KKT: AMD ordering of the KKT pattern.
             amd_status, perm, permuted = permute_KKT(KKT)
             if amd_status < 0 or permuted is None:
@@ -167,6 +223,9 @@ class QDLDLSolver:
             self._symbolic_key = symbolic_key
             self._perm = list(perm)
             self._pinv = None
+            if CPU_SYMBOLIC_CACHE and SYMBOLIC_CACHE_SIZE > 0:
+                _CPU_SYMBOLIC_CACHE.insert(0, (symbolic_key, tuple(self._perm)))
+                del _CPU_SYMBOLIC_CACHE[SYMBOLIC_CACHE_SIZE:]
         else:
             # The ordering depends only on the pattern, as in the C update paths.
             if self._pinv is None:
@@ -182,9 +241,26 @@ class QDLDLSolver:
                 "Error in KKT matrix LDL factorization when computing the "
                 "elimination tree."
             )
-        positive, Lp, Li, Lx, D, Dinv = qdldl_factor(
-            size, Kp, Ki, Kx, Lnz, etree, sum_lnz, zero=zero, one=one
-        )
+        arrays = None
+        if (
+            compiled_loops is not None
+            and COMPILED_LOOPS
+            and matrix.dtype == torch.float64
+        ):
+            positive, Lp, Li, Lx, D, Dinv = compiled_loops.qdldl_factor(
+                size, Kp, Ki, Kx, Lnz, etree, sum_lnz
+            )
+            if positive >= 0:
+                index = compiled_loops.index_array
+                arrays = (index(Lp), index(Li), Lx, Dinv, index(self._perm))
+            # The stored factors keep the form of the interpreted loops.
+            Lp, Li, Lx, D, Dinv = (
+                Lp.tolist(), Li.tolist(), Lx.tolist(), D.tolist(), Dinv.tolist()
+            )
+        else:
+            positive, Lp, Li, Lx, D, Dinv = qdldl_factor(
+                size, Kp, Ki, Kx, Lnz, etree, sum_lnz, zero=zero, one=one
+            )
         if positive < 0:
             self._matrix = matrix
             self._kkt = (Kp, Ki, Kx)
@@ -197,6 +273,7 @@ class QDLDLSolver:
             )
         self._matrix = matrix
         self._factors = (Lp, Li, Lx, D, Dinv)
+        self._arrays = arrays
         self._kkt = (Kp, Ki, Kx)
         self._symbolic = (Lnz, etree)
         self.positive_d_count = int(positive)
@@ -319,6 +396,7 @@ class QDLDLSolver:
                 "elements. There are zeros in the diagonal matrix."
             )
         self._factors = (factor.Lp, factor.Li, Lx, D, Dinv)
+        self._arrays = None
         self._program = (symbolic["solve"], symbolic["solve"].bind(Lx))
         self.positive_d_count = int((D > 0).sum().item())
         self.factorization_count += 1
@@ -336,6 +414,14 @@ class QDLDLSolver:
             if on_device:
                 program, bound = self._program
                 columns.append(program.run(bound, Dinv, column))
+                continue
+            if self._arrays is not None:
+                # LDLSolve by the compiled loops, on the float64 values
+                # themselves (no conversion to Python scalars).
+                values = compiled_loops.ldl_solve(
+                    column.detach().cpu().numpy(), *self._arrays
+                )
+                columns.append(torch.from_numpy(values).to(rhs.device))
                 continue
             values = ldl_solve(_scalars(column), Lp, Li, Lx, Dinv, self._perm)
             columns.append(
@@ -376,6 +462,183 @@ class QDLDLSolver:
             solution = solution.reshape(-1)
         return solution, diagnostics
 
+    def _step_arrays(self, x, z, y, q, rho_inv_vec, rho_vec, l, u):
+        """The vectors of one ADMM iteration as float64 arrays, or ``None``
+        when the compiled iteration does not apply."""
+
+        if (
+            not COMPILED_STEP
+            or self._arrays is None
+            or not self.ready
+            or self._matrix is None
+            or type(self).solve is not _INTERPRETED_SOLVE
+            or "solve" in self.__dict__
+        ):
+            return None
+        vectors = (x, z, y, q, rho_inv_vec, rho_vec, l, u)
+        for vector in vectors:
+            if (
+                not torch.is_tensor(vector)
+                or vector.ndim != 1
+                or vector.dtype != torch.float64
+                or vector.device.type != "cpu"
+            ):
+                return None
+        n, m = x.numel(), z.numel()
+        if n + m != self._arrays[4].size or q.numel() != n:
+            return None
+        if any(vector.numel() != m for vector in (y, rho_inv_vec, rho_vec, l, u)):
+            return None
+        return [as_array(vector) for vector in vectors]
+
+    def _device_steps(self, count, x, z, y, q, sigma, rho_inv_vec, rho_vec, l, u, alpha):
+        """``count`` iterations by the CUDA kernels: ``(code, x, z, y, delta_y)``,
+        or ``None`` when they do not apply."""
+
+        if (
+            not FUSED_ADMM
+            or not device_programs.ONE_LAUNCH_SOLVE
+            or not self.ready
+            or self._matrix is None
+            or self._factors is None
+            or type(self).solve is not _INTERPRETED_SOLVE
+            or "solve" in self.__dict__
+        ):
+            return None
+        Lx, Dinv = self._factors[2], self._factors[4]
+        if not torch.is_tensor(Lx) or not Lx.is_cuda or self._program is None:
+            return None
+        program, bound = self._program
+        kernel = program.kernel
+        if kernel is None:
+            return None
+        vectors = (x, z, y, q, rho_inv_vec, rho_vec, l, u)
+        for vector in vectors + (bound[3], Dinv):
+            if (
+                not torch.is_tensor(vector)
+                or vector.ndim != 1
+                or vector.dtype != torch.float64
+                or vector.device != Lx.device
+                or not vector.is_contiguous()
+            ):
+                return None
+        n, m = x.numel(), z.numel()
+        if n + m != kernel.n or q.numel() != n or n + m == 0:
+            return None
+        if any(vector.numel() != m for vector in (y, rho_inv_vec, rho_vec, l, u)):
+            return None
+        return torchADMMKernel.run(
+            int(count), kernel, bound[3], Dinv, x, z, y, q, sigma,
+            rho_inv_vec, rho_vec, l, u, alpha,
+        )
+
+    def _step_diagnostics(self):
+        return LinearSolveDiagnostics(
+            solver=self.solver_name,
+            factorization_info=self._info,
+            factorization_count=self.factorization_count,
+            solve_count=self.solve_count,
+            linear_residual_norm=None,
+            relative_linear_residual=None,
+        ).as_dict()
+
+    def admm_steps(self, count, x, z, y, q, sigma, rho_inv_vec, rho_vec, l, u, alpha):
+        """``count`` consecutive ADMM iterations by the compiled loops.
+
+        Returns ``(x, z, y, diagnostics)`` after the last one.  Returns
+        ``None`` when the compiled iteration does not apply, and ``False``
+        when one of the iterations met a non-finite right-hand side or
+        solution; in both cases nothing is changed and the caller runs the
+        iterations one at a time, which raises the error at its iteration.
+        """
+
+        if count >= 1:
+            on_device = self._device_steps(
+                count, x, z, y, q, sigma, rho_inv_vec, rho_vec, l, u, alpha
+            )
+            if on_device is not None:
+                if on_device[0] != 0:
+                    return False
+                self.solve_count += int(count)
+                return on_device[1], on_device[2], on_device[3], self._step_diagnostics()
+        if not COMPILED_BATCH or count < 1:
+            return None
+        arrays = self._step_arrays(x, z, y, q, rho_inv_vec, rho_vec, l, u)
+        if arrays is None:
+            return None
+        code, x_next, z_next, y_next = compiled_loops.admm_steps(
+            count, arrays[0], arrays[1], arrays[2], arrays[3], sigma, arrays[4],
+            arrays[5], arrays[6], arrays[7], alpha, *self._arrays,
+        )
+        if code != 0:
+            return False
+        self.solve_count += int(count)
+        diagnostics = LinearSolveDiagnostics(
+            solver=self.solver_name,
+            factorization_info=self._info,
+            factorization_count=self.factorization_count,
+            solve_count=self.solve_count,
+            linear_residual_norm=None,
+            relative_linear_residual=None,
+        ).as_dict()
+        return (
+            torch.from_numpy(x_next),
+            torch.from_numpy(z_next),
+            torch.from_numpy(y_next),
+            diagnostics,
+        )
+
+    def admm_step(self, x, z, y, q, sigma, rho_inv_vec, rho_vec, l, u, alpha):
+        """One ADMM iteration by the compiled loops, or ``None``.
+
+        Computes what ``build_kkt_rhs``, ``solve``, ``recover_z_tilde`` and
+        ``admm_vector_update`` of ``torchOSQP`` compute, with the same
+        operations per entry, and returns ``(x, z, y, delta_y, diagnostics)``.
+        Returns ``None`` when the compiled loops do not apply (no Numba, CUDA
+        or float32 values, factors made by the tensor programs, or ``solve``
+        replaced by a test), so that the caller uses those functions.
+        """
+
+        on_device = self._device_steps(
+            1, x, z, y, q, sigma, rho_inv_vec, rho_vec, l, u, alpha
+        )
+        if on_device is not None:
+            # The two checks of solve(), with its messages and in its order.
+            if on_device[0] == 1:
+                raise ValueError("The linear-system right-hand side contains NaN or Inf.")
+            if on_device[0] == 2:
+                raise TorchLinearSolveError("QDLDL solve returned a non-finite solution.")
+            self.solve_count += 1
+            return (*on_device[1:], self._step_diagnostics())
+        arrays = self._step_arrays(x, z, y, q, rho_inv_vec, rho_vec, l, u)
+        if arrays is None:
+            return None
+        code, x_next, z_next, y_next, delta_y = compiled_loops.admm_step(
+            arrays[0], arrays[1], arrays[2], arrays[3], sigma, arrays[4],
+            arrays[5], arrays[6], arrays[7], alpha, *self._arrays,
+        )
+        # The two checks of solve(), with its messages and in its order.
+        if code == 1:
+            raise ValueError("The linear-system right-hand side contains NaN or Inf.")
+        if code == 2:
+            raise TorchLinearSolveError("QDLDL solve returned a non-finite solution.")
+        self.solve_count += 1
+        diagnostics = LinearSolveDiagnostics(
+            solver=self.solver_name,
+            factorization_info=self._info,
+            factorization_count=self.factorization_count,
+            solve_count=self.solve_count,
+            linear_residual_norm=None,
+            relative_linear_residual=None,
+        ).as_dict()
+        return (
+            torch.from_numpy(x_next),
+            torch.from_numpy(z_next),
+            torch.from_numpy(y_next),
+            torch.from_numpy(delta_y),
+            diagnostics,
+        )
+
     # Read-only views used by the C parity tests.
     @property
     def permutation(self):
@@ -388,3 +651,7 @@ class QDLDLSolver:
     @property
     def permuted_kkt(self):
         return self._kkt
+
+
+# admm_step stands in for solve() only while solve() is this function.
+_INTERPRETED_SOLVE = QDLDLSolver.solve

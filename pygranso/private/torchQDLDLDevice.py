@@ -32,12 +32,32 @@ import numpy as np
 import torch
 
 import pygranso.private.torchCSC as torch_csc
+from pygranso.private import torchQDLDLFactorKernel, torchQDLDLKernel
 from pygranso.private.torchQDLDL import QDLDL_UNKNOWN, QDLDL_UNUSED, QDLDL_USED
+
+try:
+    # The schedule of FactorProgram by a compiled loop (integers only).
+    from pygranso.private import torchSymbolicCompiled as compiled_setup
+except ImportError:
+    compiled_setup = None
+
+# False keeps the Python loop of FactorProgram.__init__; the tables are the same.
+COMPILED_SETUP = True
 
 # Test hook for ``QDLDL_Lsolve``: ``True`` sums it row by row, ``False`` applies
 # it step by step, ``None`` takes the one with fewer tensor operations.  The
 # three give the same bits.
 FORWARD_BY_ROWS = None
+
+# CUDA float64 solves run as one launch of the kernel of torchQDLDLKernel when
+# it is available.  False keeps the tensor operations below; the results are
+# the same bits.
+ONE_LAUNCH_SOLVE = True
+
+# CUDA float64 factorizations run as one launch of the kernel of
+# torchQDLDLFactorKernel when it is available.  The tensor steps below are then
+# built only if they are needed.  False keeps the tensor steps; same bits.
+ONE_LAUNCH_FACTOR = True
 
 # Columns of L up to this length are scheduled one term at a time in the setup
 # of FactorProgram; longer ones with array operations.  Only the setup time
@@ -65,7 +85,7 @@ def _steps(times, columns, device):
 class FactorProgram:
     """The operations of ``QDLDL_factor`` for one upper-triangular CSC pattern."""
 
-    def __init__(self, n, Ap, Ai, Lnz, etree, sumLnz, device):
+    def __init__(self, n, Ap, Ai, Lnz, etree, sumLnz, device, kernel=True):
         # Value slots: the entries of A, a zero, then yVals (one per entry of
         # L), Lx, D and Dinv.
         nnz = Ap[n]
@@ -78,156 +98,184 @@ class FactorProgram:
         self.n, self.nnz, self.sumLnz = n, nnz, sumLnz
         self.l0, self.d0, self.i0 = l0, d0, i0
 
-        # ready[slot] is the step after which a value is final.  The loop over
-        # one column of L (the innermost loop of QDLDL_factor) touches every
-        # target once, so its steps are computed for the whole column at once.
-        ready = np.zeros(self.size, dtype=np.int64)
-        start_target, start_source = [], []
-        column_steps, column_targets = [], []  # yVals[Li[j]] -= Lx[j] * yVals_cidx
-        column_first, column_count, column_y = [], [], []
-        d_sub = ([], [], [], [])  # step, target, factor, factor
-        mul = ([], [], [], [])
-        rec = ([], [], [])  # step, target, source
+        schedule = None
+        if compiled_setup is not None and COMPILED_SETUP:
+            schedule = compiled_setup.factor_schedule(
+                n, Ap, Ai, Lnz, etree, sumLnz, _SHORT_COLUMN, zero_slot, y0, l0, d0, i0
+            )
+        if schedule is not None:
+            self.Lp, self.Li = schedule["Lp"], schedule["Li"]
+            self.start_target = torch.from_numpy(schedule["start_target"]).to(device)
+            self.start_source = torch.from_numpy(schedule["start_source"]).to(device)
+            sub, mul, rec, last = (
+                schedule["sub"], schedule["mul"], schedule["rec"], schedule["last"]
+            )
+        else:
+            # ready[slot] is the step after which a value is final.  The loop over
+            # one column of L (the innermost loop of QDLDL_factor) touches every
+            # target once, so its steps are computed for the whole column at once.
+            ready = np.zeros(self.size, dtype=np.int64)
+            start_target, start_source = [], []
+            column_steps, column_targets = [], []  # yVals[Li[j]] -= Lx[j] * yVals_cidx
+            column_first, column_count, column_y = [], [], []
+            d_sub = ([], [], [], [])  # step, target, factor, factor
+            mul = ([], [], [], [])
+            rec = ([], [], [])  # step, target, source
 
-        Lp = [0] * (n + 1)
-        Li = np.zeros(sumLnz, dtype=np.int64)
-        Li_list = [0] * sumLnz  # the same, for the scalar loop of short columns
-        yMarkers = [QDLDL_UNUSED] * n
-        yIdx = [0] * n
-        elimBuffer = [0] * n
-        LNextSpaceInCol = np.zeros(n, dtype=np.int64)
-        ySource = [zero_slot] * n
-        for i in range(n):
-            Lp[i + 1] = Lp[i] + Lnz[i]
-            LNextSpaceInCol[i] = Lp[i]
-        next_list = Lp[:n]  # LNextSpaceInCol, for scalar access
+            Lp = [0] * (n + 1)
+            Li = np.zeros(sumLnz, dtype=np.int64)
+            Li_list = [0] * sumLnz  # the same, for the scalar loop of short columns
+            yMarkers = [QDLDL_UNUSED] * n
+            yIdx = [0] * n
+            elimBuffer = [0] * n
+            LNextSpaceInCol = np.zeros(n, dtype=np.int64)
+            ySource = [zero_slot] * n
+            for i in range(n):
+                Lp[i + 1] = Lp[i] + Lnz[i]
+                LNextSpaceInCol[i] = Lp[i]
+            next_list = Lp[:n]  # LNextSpaceInCol, for scalar access
 
-        def reciprocal(k):
-            step = int(ready[d0 + k]) + 1
-            ready[i0 + k] = step
-            rec[0].append(step)
-            rec[1].append(i0 + k)
-            rec[2].append(d0 + k)
+            def reciprocal(k):
+                step = int(ready[d0 + k]) + 1
+                ready[i0 + k] = step
+                rec[0].append(step)
+                rec[1].append(i0 + k)
+                rec[2].append(d0 + k)
 
-        # D[0] = Ax[0]
-        start_target.append(d0)
-        start_source.append(0)
-        reciprocal(0)
+            # D[0] = Ax[0]
+            start_target.append(d0)
+            start_source.append(0)
+            reciprocal(0)
 
-        for k in range(1, n):
-            nnzY = 0
-            d_source = zero_slot
-            for i in range(Ap[k], Ap[k + 1]):
-                bidx = Ai[i]
-                if bidx == k:
-                    d_source = i
-                    continue
-                ySource[bidx] = i
-                nextIdx = bidx
-                if yMarkers[nextIdx] == QDLDL_UNUSED:
-                    yMarkers[nextIdx] = QDLDL_USED
-                    elimBuffer[0] = nextIdx
-                    nnzE = 1
-                    nextIdx = etree[bidx]
-                    while nextIdx != QDLDL_UNKNOWN and nextIdx < k:
-                        if yMarkers[nextIdx] == QDLDL_USED:
-                            break
+            for k in range(1, n):
+                nnzY = 0
+                d_source = zero_slot
+                for i in range(Ap[k], Ap[k + 1]):
+                    bidx = Ai[i]
+                    if bidx == k:
+                        d_source = i
+                        continue
+                    ySource[bidx] = i
+                    nextIdx = bidx
+                    if yMarkers[nextIdx] == QDLDL_UNUSED:
                         yMarkers[nextIdx] = QDLDL_USED
-                        elimBuffer[nnzE] = nextIdx
-                        nnzE += 1
-                        nextIdx = etree[nextIdx]
-                    while nnzE:
-                        nnzE -= 1
-                        yIdx[nnzY] = elimBuffer[nnzE]
-                        nnzY += 1
+                        elimBuffer[0] = nextIdx
+                        nnzE = 1
+                        nextIdx = etree[bidx]
+                        while nextIdx != QDLDL_UNKNOWN and nextIdx < k:
+                            if yMarkers[nextIdx] == QDLDL_USED:
+                                break
+                            yMarkers[nextIdx] = QDLDL_USED
+                            elimBuffer[nnzE] = nextIdx
+                            nnzE += 1
+                            nextIdx = etree[nextIdx]
+                        while nnzE:
+                            nnzE -= 1
+                            yIdx[nnzY] = elimBuffer[nnzE]
+                            nnzY += 1
 
-            d_slot = d0 + k
-            start_target.append(d_slot)
-            start_source.append(d_source)
-            d_ready = 0
-            for i in range(nnzY - 1, -1, -1):
-                cidx = yIdx[i]
-                tmpIdx = next_list[cidx]
-                y_slot = y0 + tmpIdx
-                start_target.append(y_slot)
-                start_source.append(ySource[cidx])
-                y_ready = int(ready[y_slot])
-                first = Lp[cidx]
-                if tmpIdx - first <= _SHORT_COLUMN:
-                    # yVals[Li[j]] -= Lx[j] * yVals_cidx, one term at a time
-                    for j in range(first, tmpIdx):
-                        row = Li_list[j]
-                        target = y0 + next_list[row]
-                        step = max(ready.item(l0 + j), y_ready, ready.item(target)) + 1
-                        ready[target] = step
-                        d_sub[0].append(step)
-                        d_sub[1].append(target)
-                        d_sub[2].append(l0 + j)
-                        d_sub[3].append(y_slot)
-                else:
-                    # The same for j = first .. tmpIdx - 1 at once.
-                    rows = Li[first:tmpIdx]
-                    targets = y0 + LNextSpaceInCol[rows]
-                    steps = (
-                        np.maximum(
-                            np.maximum(ready[l0 + first : l0 + tmpIdx], y_ready),
-                            ready[targets],
+                d_slot = d0 + k
+                start_target.append(d_slot)
+                start_source.append(d_source)
+                d_ready = 0
+                for i in range(nnzY - 1, -1, -1):
+                    cidx = yIdx[i]
+                    tmpIdx = next_list[cidx]
+                    y_slot = y0 + tmpIdx
+                    start_target.append(y_slot)
+                    start_source.append(ySource[cidx])
+                    y_ready = int(ready[y_slot])
+                    first = Lp[cidx]
+                    if tmpIdx - first <= _SHORT_COLUMN:
+                        # yVals[Li[j]] -= Lx[j] * yVals_cidx, one term at a time
+                        for j in range(first, tmpIdx):
+                            row = Li_list[j]
+                            target = y0 + next_list[row]
+                            step = max(ready.item(l0 + j), y_ready, ready.item(target)) + 1
+                            ready[target] = step
+                            d_sub[0].append(step)
+                            d_sub[1].append(target)
+                            d_sub[2].append(l0 + j)
+                            d_sub[3].append(y_slot)
+                    else:
+                        # The same for j = first .. tmpIdx - 1 at once.
+                        rows = Li[first:tmpIdx]
+                        targets = y0 + LNextSpaceInCol[rows]
+                        steps = (
+                            np.maximum(
+                                np.maximum(ready[l0 + first : l0 + tmpIdx], y_ready),
+                                ready[targets],
+                            )
+                            + 1
                         )
-                        + 1
-                    )
-                    ready[targets] = steps
-                    column_steps.append(steps)
-                    column_targets.append(targets)
-                    column_first.append(first)
-                    column_count.append(tmpIdx - first)
-                    column_y.append(y_slot)
-                Li[tmpIdx] = k
-                Li_list[tmpIdx] = k
-                # Lx[tmpIdx] = yVals_cidx * Dinv[cidx]
-                l_slot = l0 + tmpIdx
-                step = max(y_ready, int(ready[i0 + cidx])) + 1
-                ready[l_slot] = step
-                mul[0].append(step)
-                mul[1].append(l_slot)
-                mul[2].append(y_slot)
-                mul[3].append(i0 + cidx)
-                # D[k] -= yVals_cidx * Lx[tmpIdx]
-                d_ready = max(step, d_ready) + 1
-                d_sub[0].append(d_ready)
-                d_sub[1].append(d_slot)
-                d_sub[2].append(y_slot)
-                d_sub[3].append(l_slot)
-                LNextSpaceInCol[cidx] += 1
-                next_list[cidx] += 1
-                ySource[cidx] = zero_slot
-                yMarkers[cidx] = QDLDL_UNUSED
-            ready[d_slot] = d_ready
-            reciprocal(k)
+                        ready[targets] = steps
+                        column_steps.append(steps)
+                        column_targets.append(targets)
+                        column_first.append(first)
+                        column_count.append(tmpIdx - first)
+                        column_y.append(y_slot)
+                    Li[tmpIdx] = k
+                    Li_list[tmpIdx] = k
+                    # Lx[tmpIdx] = yVals_cidx * Dinv[cidx]
+                    l_slot = l0 + tmpIdx
+                    step = max(y_ready, int(ready[i0 + cidx])) + 1
+                    ready[l_slot] = step
+                    mul[0].append(step)
+                    mul[1].append(l_slot)
+                    mul[2].append(y_slot)
+                    mul[3].append(i0 + cidx)
+                    # D[k] -= yVals_cidx * Lx[tmpIdx]
+                    d_ready = max(step, d_ready) + 1
+                    d_sub[0].append(d_ready)
+                    d_sub[1].append(d_slot)
+                    d_sub[2].append(y_slot)
+                    d_sub[3].append(l_slot)
+                    LNextSpaceInCol[cidx] += 1
+                    next_list[cidx] += 1
+                    ySource[cidx] = zero_slot
+                    yMarkers[cidx] = QDLDL_UNUSED
+                ready[d_slot] = d_ready
+                reciprocal(k)
 
-        self.Lp, self.Li = Lp, Li_list
-        self.start_target = torch.tensor(start_target, dtype=torch.int64, device=device)
-        self.start_source = torch.tensor(start_source, dtype=torch.int64, device=device)
-        # All subtractions: those of the long columns, then the others.
-        counts = np.asarray(column_count, dtype=np.int64)
-        offsets = np.cumsum(counts) - counts
-        within = np.arange(int(counts.sum()), dtype=np.int64) - np.repeat(offsets, counts)
-        sub = (
-            np.concatenate(column_steps + [np.asarray(d_sub[0], dtype=np.int64)]),
-            np.concatenate(column_targets + [np.asarray(d_sub[1], dtype=np.int64)]),
-            np.concatenate(
-                (
-                    l0 + np.repeat(np.asarray(column_first, dtype=np.int64), counts) + within,
-                    np.asarray(d_sub[2], dtype=np.int64),
-                )
-            ),
-            np.concatenate(
-                (
-                    np.repeat(np.asarray(column_y, dtype=np.int64), counts),
-                    np.asarray(d_sub[3], dtype=np.int64),
-                )
-            ),
+            self.Lp, self.Li = Lp, Li_list
+            self.start_target = torch.tensor(start_target, dtype=torch.int64, device=device)
+            self.start_source = torch.tensor(start_source, dtype=torch.int64, device=device)
+            # All subtractions: those of the long columns, then the others.
+            counts = np.asarray(column_count, dtype=np.int64)
+            offsets = np.cumsum(counts) - counts
+            within = np.arange(int(counts.sum()), dtype=np.int64) - np.repeat(offsets, counts)
+            sub = (
+                np.concatenate(column_steps + [np.asarray(d_sub[0], dtype=np.int64)]),
+                np.concatenate(column_targets + [np.asarray(d_sub[1], dtype=np.int64)]),
+                np.concatenate(
+                    (
+                        l0 + np.repeat(np.asarray(column_first, dtype=np.int64), counts) + within,
+                        np.asarray(d_sub[2], dtype=np.int64),
+                    )
+                ),
+                np.concatenate(
+                    (
+                        np.repeat(np.asarray(column_y, dtype=np.int64), counts),
+                        np.asarray(d_sub[3], dtype=np.int64),
+                    )
+                ),
+            )
+            last = int(ready.max())
+        # The inputs, kept to build the tensor steps later when the kernel runs
+        # the factorization.
+        self._inputs = (n, Ap, Ai, Lnz, etree, sumLnz)
+        self.device = device
+        self.kernel = (
+            torchQDLDLFactorKernel.build(
+                self.size, last, sub, mul, rec, device, (etree, self.Lp, y0, l0, d0, i0)
+            )
+            if kernel and ONE_LAUNCH_FACTOR
+            else None
         )
-        last = int(ready.max())
+        self.steps = None if self.kernel is not None else self._build_steps(sub, mul, rec, last, device)
+
+    @staticmethod
+    def _build_steps(sub, mul, rec, last, device):
         # Per step: the factors of all products as one (2, k) index, the
         # products that are subtracted first, then the entries of L; and the
         # reciprocals.  Everything is moved to the device as six tensors.
@@ -265,7 +313,7 @@ class FactorProgram:
                 torch.split(torch.cat(column).to(device), size)
                 for column, size in zip(flat, sizes)
             ]
-            self.steps = [
+            return [
                 (
                     factors.view(2, -1) if factors.numel() else None,
                     sub_target if sub_target.numel() else None,
@@ -274,8 +322,7 @@ class FactorProgram:
                 )
                 for factors, sub_target, mul_target, rec_target, rec_source in zip(*parts)
             ]
-        else:
-            self.steps = []
+        return []
 
     def run(self, Ax):
         """Returns ``(Lx, D, Dinv)`` for the values ``Ax`` of the pattern."""
@@ -284,7 +331,20 @@ class FactorProgram:
         values[: self.nnz] = Ax
         values[self.start_target] = values[self.start_source]
         one = Ax.new_ones(())
-        for factors, sub_target, mul_target, rec in self.steps:
+        if (
+            ONE_LAUNCH_FACTOR
+            and self.kernel is not None
+            and Ax.dtype == torch.float64
+            and Ax.is_cuda
+            and self.kernel.run(values)
+        ):
+            steps = ()
+        else:
+            if self.steps is None:
+                # The tensor steps of the same schedule, built on first use.
+                self.steps = FactorProgram(*self._inputs, self.device, kernel=False).steps
+            steps = self.steps
+        for factors, sub_target, mul_target, rec in steps:
             if factors is not None:
                 pair = values[factors]
                 product = pair[0] * pair[1]
@@ -434,16 +494,22 @@ class SolveProgram:
         # x[Li[j]] are done.  Row by row: the terms of x[r], which C subtracts
         # in ascending column order, are summed once every x[i] is final.
         # The rows of one column are distinct, so a column is handled at once.
-        ready = np.zeros(n, dtype=np.int64)
-        level = np.zeros(n, dtype=np.int64)
-        steps = np.zeros(nnz, dtype=np.int64)
-        for i in occupied:
-            first, last = Lp[i], Lp[i + 1]
-            rows = rows_of[first:last]
-            step = np.maximum(ready[rows], ready[i]) + 1
-            ready[rows] = step
-            steps[first:last] = step
-            level[rows] = np.maximum(level[rows], level[i] + 1)
+        schedule = None
+        if compiled_setup is not None and COMPILED_SETUP:
+            schedule = compiled_setup.solve_schedule(n, pointers, rows_of)
+        if schedule is not None:
+            ready, level, steps, stage = schedule
+        else:
+            ready = np.zeros(n, dtype=np.int64)
+            level = np.zeros(n, dtype=np.int64)
+            steps = np.zeros(nnz, dtype=np.int64)
+            for i in occupied:
+                first, last = Lp[i], Lp[i + 1]
+                rows = rows_of[first:last]
+                step = np.maximum(ready[rows], ready[i]) + 1
+                ready[rows] = step
+                steps[first:last] = step
+                level[rows] = np.maximum(level[rows], level[i] + 1)
         # The terms of each row, in ascending column order.
         by_row = np.argsort(rows_of, kind="stable")
         row_pointers = np.zeros(n + 1, dtype=np.int64)
@@ -475,13 +541,18 @@ class SolveProgram:
             )
 
         # QDLDL_Ltsolve: x[i] -= Lx[j] * x[Li[j]] over column i, i descending.
-        stage = np.zeros(n, dtype=np.int64)
-        for i in reversed(occupied):
-            stage[i] = 1 + stage[rows_of[Lp[i] : Lp[i + 1]]].max()
+        if schedule is None:
+            stage = np.zeros(n, dtype=np.int64)
+            for i in reversed(occupied):
+                stage[i] = 1 + stage[rows_of[Lp[i] : Lp[i + 1]]].max()
         self.backward = _RowSums(
             n, nnz, stage, pointers, np.arange(nnz, dtype=np.int64), rows_of, device
         )
         self.backward.build()
+        # The same solve as one launch, when the kernel is available.
+        self.kernel = torchQDLDLKernel.build(
+            n, self.perm, steps, rows_of, column_of, stage, pointers, rows_of, device
+        )
 
     def bind(self, Lx):
         """Gather ``-Lx`` in the order the steps use it.
@@ -496,7 +567,7 @@ class SolveProgram:
             forward = self.forward.bind(extended)
         else:
             forward = torch.split(negative[self.forward_entry], self.forward_sizes)
-        return forward, self.backward.bind(extended), Lx.new_tensor([1.0, 0.0])
+        return forward, self.backward.bind(extended), Lx.new_tensor([1.0, 0.0]), Lx
 
     def run(self, bound, Dinv, b):
         # The sums are first done without the correction for sums that C
@@ -504,6 +575,17 @@ class SolveProgram:
         # every row is written once per sweep, so when no entry is -0.0 before
         # either sweep no correction was needed.  Otherwise the solve is
         # repeated with it.
+        if (
+            ONE_LAUNCH_SOLVE
+            and self.kernel is not None
+            and b.dtype == torch.float64
+            and b.dim() == 1
+        ):
+            # The kernel applies the C loops themselves, so -0.0 needs no
+            # correction.
+            result = self.kernel.run(bound[3], Dinv, b)
+            if result is not None:
+                return result
         if torch_csc.FORCE_LEVEL_LOOP or b.dtype != torch.float64:
             return self._run(bound, Dinv, b, True)[0]
         result, zero = self._run(bound, Dinv, b, False)
@@ -512,7 +594,7 @@ class SolveProgram:
         return result
 
     def _run(self, bound, Dinv, b, signed_zero):
-        forward_values, backward_values, tail = bound
+        forward_values, backward_values, tail = bound[:3]
         # bp[j] = b[P[j]], followed by the entry that stays 1.0 and the entry
         # for the spare column.
         x = torch.cat((b[self.perm], tail))

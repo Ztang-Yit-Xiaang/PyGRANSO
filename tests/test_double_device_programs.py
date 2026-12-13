@@ -201,11 +201,17 @@ def test_accumulate_from_a_start_keeps_the_sign_of_zero(seed, loop, device, monk
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("loop", [False, True])
+@pytest.mark.parametrize("kernel", [False, True])
 @pytest.mark.parametrize("seed", range(12))
-def test_accumulate_with_a_few_long_rows(seed, loop, device, monkeypatch):
-    """A matrix with dense rows among short and empty ones is summed in groups."""
+def test_accumulate_with_a_few_long_rows(seed, kernel, loop, device, monkeypatch):
+    """A matrix with dense rows among short and empty ones is summed in groups.
+
+    On CUDA the one-launch kernel sums instead when it is on; both routes must
+    give the bits of the scalar recurrence.
+    """
 
     monkeypatch.setattr(torch_csc, "FORCE_LEVEL_LOOP", loop)
+    monkeypatch.setattr(torch_csc, "ONE_LAUNCH_ACCUMULATE", kernel)
     rng = np.random.default_rng(seed)
     n_out, n_in = 150, 400
     stored = rng.random((n_out, n_in)) < 0.01
@@ -239,4 +245,5 @@ def test_accumulate_with_a_few_long_rows(seed, loop, device, monkeypatch):
                 torch.tensor(start, dtype=torch.float64, device=device) if use_start else None,
             )
             assert _bits(result) == _bits(expected)
-    assert (plan._groups is not None) == (not loop)
+    in_kernel = kernel and device == "cuda" and not loop
+    assert (plan._groups is not None) == (not loop and not in_kernel)

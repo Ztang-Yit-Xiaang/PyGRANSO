@@ -9,10 +9,157 @@ one value per stored entry, explicit zeros included.
 
 from __future__ import annotations
 
+import numpy as np
 import torch
+
+from pygranso.private import torchCUDAKernel
+
+try:
+    # The loops of csc_math.c, compiled.  Numba is optional.
+    from pygranso.private import torchCSCCompiled as compiled_products
+except ImportError:
+    compiled_products = None
+
+# With Numba installed, products of float64 values on the CPU use the compiled
+# C loops.  False keeps the tensor form below; the results are the same bits.
+COMPILED_PRODUCTS = True
+
+# Two CSCMatrix objects that share one values tensor compare equal without
+# reading the values.  After osqp_update_data_vec the C solver does not look at
+# P and A at all; a call that passes only q, l, u reaches the comparisons with
+# the stored objects.  False reads the values every time; the answer is the same.
+SAME_OBJECT_SHORTCUT = True
+
+def as_array(vector):
+    """The values of a CPU tensor as a C-contiguous NumPy array, without a copy
+    when the tensor is contiguous.  ``detach`` is called only when needed."""
+
+    if vector.requires_grad:
+        vector = vector.detach()
+    return np.ascontiguousarray(vector.numpy())
+
 
 # Test hook: use the per-rank loop even where the padded cumsum is available.
 FORCE_LEVEL_LOOP = False
+
+# CUDA float64 sums of ``_Plan.accumulate`` run as one launch, one thread per
+# output, when the kernel is available.  False keeps the tensor operations;
+# the results are the same bits.
+ONE_LAUNCH_ACCUMULATE = True
+_KERNEL_BLOCK = 128
+# ``acc = start or +0.0; acc += term`` over the terms of one output, in the
+# stored order, each sum rounded on its own.
+_ORDERED_ROWS = r"""
+extern "C" __global__ void ordered_rows(
+    double* out, const double* terms, const long long* pointers, const double* start,
+    long long n, long long has_start) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double acc = has_start ? start[i] : 0.0;
+    for (long long k = pointers[i]; k < pointers[i + 1]; ++k) acc = __dadd_rn(acc, terms[k]);
+    out[i] = acc;
+}
+"""
+
+
+# One ordered sum of a long vector, ``acc = start; acc += term`` in index order
+# (``OSQPVectorf_dot_prod`` and the sums of the objective).  The additions form
+# one chain, so one thread does them all.  The other threads of the block copy
+# the next terms into shared memory, from which the chain reads faster than
+# from global memory (perf/chain_floor.py).  Each sum is rounded on its own.
+ONE_LAUNCH_CHAIN = True
+_CHAIN_THREADS = 512
+_ORDERED_CHAIN = r"""
+extern "C" __global__ void ordered_chain(
+    double* out, const double* terms, const double* start, long long n, long long has_start) {
+    __shared__ double tile[512];
+    const int t = threadIdx.x;
+    double acc = has_start ? start[0] : 0.0;
+    for (long long base = 0; base < n; base += 512) {
+        const long long k = base + t;
+        if (k < n) tile[t] = terms[k];
+        __syncthreads();
+        if (t == 0) {
+            const int end = n - base < 512 ? (int)(n - base) : 512;
+            for (int j = 0; j < end; ++j) acc = __dadd_rn(acc, tile[j]);
+        }
+        __syncthreads();
+    }
+    if (t == 0) out[0] = acc;
+}
+"""
+
+
+# Several ordered sums at once: block g adds terms[pointers[g] .. pointers[g + 1])
+# in index order from +0.0, as ``ordered_chain`` does for one sum.  The sums do
+# not depend on each other, so they run side by side.
+_ORDERED_CHAINS = r"""
+extern "C" __global__ void ordered_chains(
+    double* out, const double* terms, const long long* pointers) {
+    __shared__ double tile[512];
+    const int t = threadIdx.x;
+    const long long first = pointers[blockIdx.x], last = pointers[blockIdx.x + 1];
+    double acc = 0.0;
+    for (long long base = first; base < last; base += 512) {
+        const long long k = base + t;
+        if (k < last) tile[t] = terms[k];
+        __syncthreads();
+        if (t == 0) {
+            const int end = last - base < 512 ? (int)(last - base) : 512;
+            for (int j = 0; j < end; ++j) acc = __dadd_rn(acc, tile[j]);
+        }
+        __syncthreads();
+    }
+    if (t == 0) out[blockIdx.x] = acc;
+}
+"""
+
+
+def chain_sums(terms, pointers):
+    """One ordered sum per segment of a float64 CUDA vector, from +0.0 each.
+
+    ``pointers`` is an int64 CUDA tensor with one more entry than there are
+    sums.  Returns a tensor with one sum per segment, or ``None`` when the
+    kernel is not available or the launch failed.
+    """
+
+    compiled = torchCUDAKernel.functions(terms.device, _ORDERED_CHAINS, ("ordered_chains",))
+    if compiled is None:
+        return None
+    found, launch = compiled
+    count = int(pointers.numel()) - 1
+    total = terms.new_empty(count)
+    held, arguments = torchCUDAKernel.arguments(total, terms, pointers)
+    stream = torch.cuda.current_stream(terms.device).cuda_stream
+    code = launch(
+        found["ordered_chains"], count, 1, 1, _CHAIN_THREADS, 1, 1, 0, stream, arguments, None
+    )
+    return None if code else total
+
+
+def chain_sum(terms, start=None):
+    """``start + terms[0] + terms[1] + ...`` of a float64 CUDA vector, in order.
+
+    ``start`` is a tensor with one element, or ``None`` for the +0.0 of the C
+    loops.  Returns a 0-dim tensor, or ``None`` when the kernel is not
+    available or the launch failed (the caller then uses its tensor form).
+    """
+
+    compiled = torchCUDAKernel.functions(terms.device, _ORDERED_CHAIN, ("ordered_chain",))
+    if compiled is None:
+        return None
+    found, launch = compiled
+    terms = terms.contiguous()
+    start = None if start is None else start.reshape(1).contiguous()
+    total = terms.new_empty(1)
+    held, arguments = torchCUDAKernel.arguments(
+        total, terms, start, int(terms.numel()), int(start is not None)
+    )
+    stream = torch.cuda.current_stream(terms.device).cuda_stream
+    code = launch(
+        found["ordered_chain"], 1, 1, 1, _CHAIN_THREADS, 1, 1, 0, stream, arguments, None
+    )
+    return None if code else total.reshape(())
 
 
 _NEGATIVE_ZERO_BITS = -(2**63)
@@ -84,6 +231,7 @@ class _Plan:
         self._ell = None
         self._groups = None
         self._levels = None
+        self._pointers = None
 
     def accumulate(self, products, start):
         """Sequential ``acc += term`` per output, from ``+0`` or from ``start``."""
@@ -92,6 +240,16 @@ class _Plan:
             if start is not None:
                 return start.clone()
             return products.new_zeros(self.n_out)
+        if (
+            ONE_LAUNCH_ACCUMULATE
+            and not FORCE_LEVEL_LOOP
+            and products.is_cuda
+            and products.dtype == torch.float64
+            and products.dim() == 1
+        ):
+            total = self._accumulate_in_kernel(products, start)
+            if total is not None:
+                return total
         padded = (self.n_out + 1) * (self.width + 1)
         if (
             not FORCE_LEVEL_LOOP
@@ -146,6 +304,30 @@ class _Plan:
             # Each output index occurs at most once per level.
             total[rows] = total[rows] + products[chunk]
         return total
+
+
+    def _accumulate_in_kernel(self, products, start):
+        """The sums of ``accumulate`` as one launch, one thread per output."""
+
+        compiled = torchCUDAKernel.functions(products.device, _ORDERED_ROWS, ("ordered_rows",))
+        if compiled is None:
+            return None
+        found, launch = compiled
+        if self._pointers is None:
+            counts = torch.bincount(self.out, minlength=self.n_out)
+            self._pointers = torch.cat((counts.new_zeros(1), torch.cumsum(counts, 0)))
+        products = products.contiguous()
+        start = None if start is None else start.contiguous()
+        total = products.new_empty(self.n_out)
+        held, arguments = torchCUDAKernel.arguments(
+            total, products, self._pointers, start, self.n_out, int(start is not None)
+        )
+        blocks = (self.n_out + _KERNEL_BLOCK - 1) // _KERNEL_BLOCK
+        stream = torch.cuda.current_stream(products.device).cuda_stream
+        code = launch(
+            found["ordered_rows"], blocks, 1, 1, _KERNEL_BLOCK, 1, 1, 0, stream, arguments, None
+        )
+        return None if code else total
 
 
 class CSCPattern:
@@ -284,7 +466,14 @@ class CSCMatrix:
             and self.device == other.device
             and self.dtype == other.dtype
             and self.pattern.same(other.pattern)
-            and torch.equal(self.values, other.values)
+            and (
+                # The same tensor object holds the same values, so they are
+                # not read.  Stored matrices hold finite values only (checked
+                # by _validate_qp and by QDLDLSolver.factorize), so this is
+                # the answer torch.equal gives.
+                (SAME_OBJECT_SHORTCUT and self.values is other.values)
+                or torch.equal(self.values, other.values)
+            )
         )
 
     def to_dense(self):
@@ -314,11 +503,53 @@ class CSCMatrix:
     # csc_Axpy / csc_Axpy_sym_triu / csc_Atxpy with alpha = +-1.
 
     def matvec(self, x, start=None, subtract=False):
-        plan = self.pattern.plan("sym" if self.symmetric else "Ax")
-        return self._product(plan, x, start, subtract)
+        kind = "sym" if self.symmetric else "Ax"
+        if self._uses_compiled(x, start):
+            return self._compiled_product(kind, x, start, subtract)
+        return self._product(self.pattern.plan(kind), x, start, subtract)
 
     def rmatvec(self, y, start=None, subtract=False):
+        if self._uses_compiled(y, start):
+            return self._compiled_product("Atx", y, start, subtract)
         return self._product(self.pattern.plan("Atx"), y, start, subtract)
+
+    def _uses_compiled(self, vector, start):
+        return (
+            compiled_products is not None
+            and COMPILED_PRODUCTS
+            and self.values.dtype == torch.float64
+            and self.values.device.type == "cpu"
+            and vector.ndim == 1
+            and vector.dtype == torch.float64
+            and (start is None or (start.ndim == 1 and start.dtype == torch.float64))
+        )
+
+    def _compiled_product(self, kind, vector, start, subtract):
+        # csc_Axpy / csc_Axpy_sym_triu / csc_Atxpy on the stored arrays
+        # (Ap, Ai, Ax), by the compiled C loops.
+        pattern = self.pattern
+        if "arrays" not in pattern._cache:
+            pointers, _ = pattern.lists()
+            # Unsigned indices: the compiled loops then need no test for a
+            # negative index.  The entries read and written are the same.
+            pattern._cache["arrays"] = (
+                np.asarray(pointers, dtype=np.uintp),
+                np.ascontiguousarray(pattern.rows.numpy(), dtype=np.uintp),
+            )
+        Ap, Ai = pattern._cache["arrays"]
+        n_out = pattern.m if kind == "Ax" else pattern.n
+        result = compiled_products.product(
+            kind,
+            pattern.n,
+            n_out,
+            Ap,
+            Ai,
+            as_array(self.values),
+            as_array(vector),
+            None if start is None else start.detach().numpy(),
+            bool(subtract),
+        )
+        return torch.from_numpy(result)
 
     def _product(self, plan, vector, start, subtract):
         # The product and the sum are separate operations, as in C built without

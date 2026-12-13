@@ -14,6 +14,16 @@ order mirror the C code, including its quirks; nothing is simplified.
 from pygranso.private.torchAMD import amd_order
 
 
+try:
+    # csc_symperm by a compiled loop (integers only).  Numba is optional.
+    from pygranso.private import torchSymbolicCompiled as compiled_setup
+except ImportError:
+    compiled_setup = None
+
+# False keeps the Python loops of csc_symperm; the result is the same.
+COMPILED_SYMPERM = True
+
+
 def _ints(values):
     return [int(v) for v in values]
 
@@ -361,6 +371,22 @@ def csc_symperm(KKT, pinv, AtoC=None, values=1):
         pinv = _ints(pinv)
 
     nzmax = Ap[n]
+    if compiled_setup is not None and COMPILED_SYMPERM and n > 0:
+        # The same loops on arrays (integers); the values are then moved to
+        # their places one by one, unchanged.
+        Cp, Ci, places = compiled_setup.symperm(n, Ap, Ai, pinv)
+        places = places.tolist()
+        Cx = None
+        if values and (Ax is not None):
+            Cx = [0.0] * nzmax
+            for p, q in enumerate(places):
+                if q >= 0:
+                    Cx[q] = Ax[p]
+        if AtoC is not None:
+            for p, q in enumerate(places):
+                if q >= 0:
+                    AtoC[p] = q
+        return {"m": n, "n": n, "nzmax": nzmax, "p": Cp.tolist(), "i": Ci.tolist(), "x": Cx}
     Cp = [0] * (n + 1)
     Ci = [0] * nzmax
     Cx = [0.0] * nzmax if (values and (Ax is not None)) else None

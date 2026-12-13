@@ -5,13 +5,52 @@ from __future__ import annotations
 import math
 import time
 
+import numpy as np
 import torch
 
 from pygranso.private.osqpWorkspace import TorchOSQPWorkspace
 import pygranso.private.torchCSC as torch_csc
+from pygranso.private import torchInfoKernel, torchScalingKernel
 from pygranso.private.torchCSC import CSCMatrix, KKTSystem
 from pygranso.private.torchLinearSolve import TorchLinearSolveError
 from pygranso.private.torchQDLDLSolve import QDLDLSolver, _QDLDLNumericError
+
+try:
+    # The loops of vector.c, compiled.  Numba is optional.
+    from pygranso.private import torchVectorCompiled as compiled_vector
+except ImportError:
+    compiled_vector = None
+
+# With Numba installed, dot products and infinity norms of float64 vectors on
+# the CPU use the compiled C loops.  False keeps the tensor forms; the results
+# are the same bits.
+COMPILED_VECTOR_OPS = True
+
+# A x, P x and A' y are computed once per iterate and reused, as C keeps them
+# in work->Ax, work->Px and work->Aty.  False computes them again at every use;
+# the results are the same bits.
+KEEP_PRODUCTS = True
+
+# With Numba installed, the norms of the residuals and tolerances and the terms
+# of the objective are computed for float64 vectors on the CPU by one compiled
+# function each, with the loops of vector.c.  False keeps one call per norm and
+# dot product; the results are the same bits.
+COMPILED_INFO = True
+
+# On CUDA the same norms and sums are computed by kernels (torchInfoKernel):
+# one launch for the entries of the seven norms and one maximum, and one launch
+# for the terms of the four sums, which are then added in index order.  False
+# keeps one call per norm and dot product; the results are the same bits.
+FUSED_INFO = True
+
+# On CUDA a pass of scale_data runs as four kernels (torchScalingKernel) and
+# the cost step keeps its tensor operations.  False keeps one tensor operation
+# per statement; the results are the same bits.
+FUSED_SCALING = True
+
+# The reciprocals of the scaling vectors D, E and of the cost scaling are taken
+# once per scaling and reused.  False takes them at every use; same bits.
+REUSE_SCALING_INVERSES = True
 
 _clock = time.perf_counter
 
@@ -90,6 +129,26 @@ def admm_vector_update(
     if return_delta_y:
         return x_next, z_next, y_next, delta_y
     return x_next, z_next, y_next
+
+
+# The functions of one ADMM iteration as defined above.  The solve loop uses
+# the compiled form of the iteration only while these names still refer to them.
+_STEP_FUNCTIONS = (build_kkt_rhs, recover_z_tilde, admm_vector_update)
+
+
+def _next_info_iteration(iteration, max_iter, check_termination, rho_mode, rho_interval):
+    """The first iteration from ``iteration`` on at which ``osqp_solve`` does
+    more than the ADMM step: iteration 1, a termination check, an iteration
+    at which rho may adapt, or the last iteration."""
+
+    if iteration <= 1:
+        return 1
+    result = max_iter
+    if check_termination > 0:
+        result = min(result, -(-iteration // check_termination) * check_termination)
+    if rho_mode != _RHO_DISABLED and rho_interval:
+        result = min(result, -(-iteration // rho_interval) * rho_interval)
+    return result
 
 
 def _setup_rho_interval(mode, requested_interval, check_termination):
@@ -198,7 +257,12 @@ def _failed_solve_info(
 
 
 def solve_torch_osqp_direct(P, q, A, l, u, settings, workspace=None):
-    """Solve ``min 0.5*x'Px + q'x`` subject to ``l <= Ax <= u``."""
+    """Solve ``min 0.5*x'Px + q'x`` subject to ``l <= Ax <= u``.
+
+    After a solve on ``workspace``, ``P`` and ``A`` may both be ``None``: the
+    stored matrices are used and only ``q``, ``l``, ``u`` are read, as
+    ``osqp_update_data_vec`` followed by ``osqp_solve`` does.
+    """
 
     workspace = workspace or TorchOSQPWorkspace()
     snapshot = _snapshot_workspace(workspace)
@@ -218,7 +282,13 @@ def solve_torch_osqp_direct(P, q, A, l, u, settings, workspace=None):
 def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
     with torch.no_grad():
         solve_started = _clock()
-        P, q, A, l, u = _validate_qp(P, q, A, l, u, settings)
+        if P is None and A is None:
+            # osqp_update_data_vec then osqp_solve: only q, l, u are given.
+            P, q, A, l, u = _validate_vector_update(workspace, q, l, u, settings)
+        elif P is None or A is None:
+            raise ValueError("P and A must be given together or omitted together.")
+        else:
+            P, q, A, l, u = _validate_qp(P, q, A, l, u, settings)
         if settings.get("rho_update_safeguard", False):
             raise ValueError("The pinned C rho update requires rho_update_safeguard=False.")
         native_failures = q.device.type == "cpu" and q.dtype == torch.float64
@@ -395,39 +465,99 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
         delta_y_t = torch.zeros_like(y)
         primal_certificate_context = None
         dual_certificate_context = None
+        kept_products = _KeptProducts(P_s, A_s)
+
+        # With the compiled loops, one ADMM iteration runs as one function with
+        # the same operations per entry.  It applies only while the functions
+        # of an iteration are those of this module (a test may replace one to
+        # observe it) and no linear residual is requested.
+        compiled_iteration = (
+            not check_linear_residual
+            and build_kkt_rhs is _STEP_FUNCTIONS[0]
+            and recover_z_tilde is _STEP_FUNCTIONS[1]
+            and admm_vector_update is _STEP_FUNCTIONS[2]
+        )
+        compiled_step = (
+            getattr(solver, "admm_step", None) if compiled_iteration else None
+        )
+        compiled_steps = (
+            getattr(solver, "admm_steps", None) if compiled_iteration else None
+        )
+        # Iterations below this number were done by one call of admm_steps.
+        batch_end = 0
 
         for iteration in range(1, max_iter + 1):
-            x_previous, z_previous, y_previous = x, z, y
-            rhs = build_kkt_rhs(x, z, y, q_s, sigma, rho_inv_vec)
-            solution, linear_diagnostics = solver.solve(
-                rhs,
-                calculate_residual=check_linear_residual,
-            )
-            latest_linear_diagnostics = linear_diagnostics
-            observed = linear_diagnostics.get("relative_linear_residual")
-            if observed is not None:
-                maximum_linear_residual = (
-                    observed
-                    if maximum_linear_residual is None
-                    else max(maximum_linear_residual, observed)
+            if iteration < batch_end:
+                continue
+            if compiled_steps is not None and not (
+                rho_mode == _RHO_TIME and rho_interval == 0
+            ):
+                # Between two info updates the loop of osqp_solve only runs
+                # update_xz_tilde, update_x, update_z, update_y and reads the
+                # clock.  Those iterations run here in one call.
+                info_iteration = _next_info_iteration(
+                    iteration, max_iter, check_termination, rho_mode, rho_interval
                 )
+                if info_iteration > iteration:
+                    batch = compiled_steps(
+                        info_iteration - iteration,
+                        x, z, y, q_s, sigma, rho_inv_vec, rho_vec, l_s, u_s, alpha,
+                    )
+                    if batch is None or batch is False:
+                        # Not applicable, or an iteration failed: one at a time.
+                        compiled_steps = None
+                    elif time_limit != 0.0 and (_clock() - solve_started) >= time_limit:
+                        # The time limit passed during these iterations.  They
+                        # are discarded and run again one at a time, so that
+                        # the limit ends the solve at an iteration boundary.
+                        solver.solve_count -= info_iteration - iteration
+                        compiled_steps = None
+                    else:
+                        x, z, y, latest_linear_diagnostics = batch
+                        batch_end = info_iteration
+                        # None of these iterations was a termination check.
+                        should_check = False
+                        continue
+            x_previous, z_previous, y_previous = x, z, y
+            step = None
+            if compiled_step is not None:
+                step = compiled_step(
+                    x, z, y, q_s, sigma, rho_inv_vec, rho_vec, l_s, u_s, alpha
+                )
+            if step is not None:
+                x, z, y, delta_y_s, linear_diagnostics = step
+                latest_linear_diagnostics = linear_diagnostics
+            else:
+                rhs = build_kkt_rhs(x, z, y, q_s, sigma, rho_inv_vec)
+                solution, linear_diagnostics = solver.solve(
+                    rhs,
+                    calculate_residual=check_linear_residual,
+                )
+                latest_linear_diagnostics = linear_diagnostics
+                observed = linear_diagnostics.get("relative_linear_residual")
+                if observed is not None:
+                    maximum_linear_residual = (
+                        observed
+                        if maximum_linear_residual is None
+                        else max(maximum_linear_residual, observed)
+                    )
 
-            x_tilde = solution[:n]
-            nu = solution[n:]
-            z_tilde = recover_z_tilde(rhs[n:], nu, rho_inv_vec)
-            x, z, y, delta_y_s = admm_vector_update(
-                x_tilde,
-                x,
-                z_tilde,
-                z,
-                y,
-                rho_vec,
-                l_s,
-                u_s,
-                alpha,
-                rho_inv_vec=rho_inv_vec,
-                return_delta_y=True,
-            )
+                x_tilde = solution[:n]
+                nu = solution[n:]
+                z_tilde = recover_z_tilde(rhs[n:], nu, rho_inv_vec)
+                x, z, y, delta_y_s = admm_vector_update(
+                    x_tilde,
+                    x,
+                    z_tilde,
+                    z,
+                    y,
+                    rho_vec,
+                    l_s,
+                    u_s,
+                    alpha,
+                    rho_inv_vec=rho_inv_vec,
+                    return_delta_y=True,
+                )
 
             elapsed = _clock() - solve_started
             time_limit_reached = time_limit != 0.0 and elapsed >= time_limit
@@ -474,7 +604,7 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
                     u_s,
                     delta_y_s,
                     None if scaled_termination else scaling["E"],
-                    None if scaled_termination else scaling["D"].reciprocal(),
+                    None if scaled_termination else _scaling_inverses(scaling)[0],
                     None if scaled_termination else scaling["E"],
                 )
                 dual_certificate_context = (
@@ -485,14 +615,17 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
                     u_s,
                     delta_x_s,
                     None if scaled_termination else scaling["D"],
-                    None if scaled_termination else scaling["D"].reciprocal(),
-                    None if scaled_termination else scaling["E"].reciprocal(),
+                    None if scaled_termination else _scaling_inverses(scaling)[0],
+                    None if scaled_termination else _scaling_inverses(scaling)[1],
                     None if scaled_termination else scaling["cost"],
                     None if scaled_termination else scaling["D"],
                 )
                 if time_limit_reached:
                     status = "time_limit_reached"
                     break
+                # update_info: compute_prim_res and compute_dual_res store
+                # A x, P x and A' y; what follows reads the stored vectors.
+                products = kept_products.get(x, y) if KEEP_PRODUCTS else None
                 last_residuals = _residuals(
                     P_s,
                     q_s,
@@ -503,11 +636,13 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
                     float(settings["eps_abs"]),
                     float(settings["eps_rel"]),
                     scaling=None if scaled_termination else scaling,
+                    products=products,
                 )
                 primal, dual, eps_primal, eps_dual = last_residuals
                 objective_values = _compute_obj_val_dual_gap(
                     P_s, q_s, l_s, u_s, x, y, scaling["cost"],
                     float(settings["eps_abs"]), float(settings["eps_rel"]),
+                    Px=None if products is None else products[1],
                 )
                 if should_check:
                     termination = _termination_status(
@@ -539,11 +674,11 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
                     )
                 if can_adapt_rho:
                     scaled_residuals = _residuals(
-                        P_s, q_s, A_s, x, z, y, 0.0, 0.0
+                        P_s, q_s, A_s, x, z, y, 0.0, 0.0, products=products
                     )
                     scaled_primal, scaled_dual = scaled_residuals[:2]
                     primal_normalizer, dual_normalizer = _residual_normalizers(
-                        P_s, q_s, A_s, x, z, y
+                        P_s, q_s, A_s, x, z, y, products
                     )
                     updated, rho_candidate, rho_vec_candidate = _adaptive_rho_update(
                         rho_bar,
@@ -607,7 +742,11 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
             x_info = x_previous if timed_out else x
             y_info = y_previous if timed_out else y
             Ax, Px, ATy = (
-                _matvec(A_s, x_info), _matvec(P_s, x_info), _rmatvec(A_s, y_info)
+                kept_products.get(x_info, y_info)
+                if KEEP_PRODUCTS
+                else (
+                    _matvec(A_s, x_info), _matvec(P_s, x_info), _rmatvec(A_s, y_info)
+                )
             )
             rel_kkt_error = _relative_kkt_error(
                 *last_residuals[:2], objective_values["duality_gap"]
@@ -615,8 +754,7 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
             Dinv = Einv = None
             cost_inverse = 1.0
             if not scaled_termination:
-                Dinv, Einv = scaling["D"].reciprocal(), scaling["E"].reciprocal()
-                cost_inverse = scaling["cost"].reciprocal()
+                Dinv, Einv, cost_inverse = _scaling_inverses(scaling)
             normalizers = _termination_normalizers(
                 Ax, Px, ATy, q_s, z, Dinv, Einv, cost_inverse
             )
@@ -631,6 +769,7 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
                 float(settings["eps_abs"]), float(settings["eps_rel"]), Px=Px,
             )
         else:
+            footer_products = kept_products.get(x, y) if KEEP_PRODUCTS else None
             last_residuals, normalizers = _residuals(
                 P_s,
                 q_s,
@@ -642,10 +781,12 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
                 float(settings["eps_rel"]),
                 scaling=None if scaled_termination else scaling,
                 return_normalizers=True,
+                products=footer_products,
             )
             objective_values = _compute_obj_val_dual_gap(
                 P_s, q_s, l_s, u_s, x, y, scaling["cost"],
                 float(settings["eps_abs"]), float(settings["eps_rel"]),
+                Px=None if footer_products is None else footer_products[1],
             )
         if not should_check or status in {"unsolved", "time_limit_reached"}:
             termination = None
@@ -710,8 +851,13 @@ def _solve_torch_osqp_direct_impl(P, q, A, l, u, settings, workspace):
             rho_residuals = _inf_norm(Ax - z_previous), _inf_norm(q_s + Px + ATy)
             rho_normalizers = _termination_normalizers(Ax, Px, ATy, q_s, z, None, None, 1.0)
         else:
-            rho_residuals = _residuals(P_s, q_s, A_s, x, z, y, 0.0, 0.0)
-            rho_normalizers = _residual_normalizers(P_s, q_s, A_s, x, z, y)
+            rho_products = kept_products.get(x, y) if KEEP_PRODUCTS else None
+            rho_residuals = _residuals(
+                P_s, q_s, A_s, x, z, y, 0.0, 0.0, products=rho_products
+            )
+            rho_normalizers = _residual_normalizers(
+                P_s, q_s, A_s, x, z, y, rho_products
+            )
         rho_estimate = _compute_rho_estimate(
             rho_bar,
             rho_residuals[0],
@@ -1039,6 +1185,56 @@ def _validate_qp(P, q, A, l, u, settings):
     return P, q, A, l, u
 
 
+def _validate_vector_update(workspace, q, l, u, settings):
+    """Checked ``q``, ``l``, ``u`` with the matrices the workspace already holds.
+
+    ``osqp_update_data_vec`` receives only the vectors: ``P`` and ``A`` stay
+    as stored by the setup or the last matrix update.  The checks on the
+    vectors are those of ``_validate_qp``.
+    """
+
+    _gpu_factorization(settings)
+    if workspace.status_problem is None:
+        raise ValueError(
+            "P and A may be omitted only after a solve on the same workspace."
+        )
+    P, A = workspace.status_problem[0], workspace.status_problem[2]
+    if not isinstance(P, CSCMatrix) or not isinstance(A, CSCMatrix):
+        raise ValueError("The workspace holds no stored P and A.")
+    tensors = {
+        "q": _dense_tensor(q, "q").reshape(-1),
+        "l": _dense_tensor(l, "l").reshape(-1),
+        "u": _dense_tensor(u, "u").reshape(-1),
+    }
+    q, l, u = (tensors[key] for key in ("q", "l", "u"))
+    if q.dtype not in {torch.float32, torch.float64}:
+        raise ValueError("Torch OSQP supports float32 and float64 only.")
+    for name, tensor in (("P", P), *tensors.items(), ("A", A)):
+        if tensor.device != q.device:
+            raise ValueError(f"{name} must be on {q.device}, got {tensor.device}.")
+        if tensor.dtype != q.dtype:
+            raise ValueError(f"{name} must use {q.dtype}, got {tensor.dtype}.")
+    n = q.numel()
+    m = l.numel()
+    if n == 0:
+        raise ValueError("Torch OSQP requires at least one variable.")
+    if tuple(P.shape) != (n, n):
+        raise ValueError(f"P must have shape {(n, n)}, got {tuple(P.shape)}.")
+    if tuple(A.shape) != (m, n):
+        raise ValueError(f"A must have shape {(m, n)}, got {tuple(A.shape)}.")
+    if u.numel() != m:
+        raise ValueError("l and u must have the same number of entries.")
+    if not bool(torch.all(torch.isfinite(q)).item()):
+        raise ValueError("q contains NaN or Inf.")
+    if bool(torch.any(torch.isnan(l)).item()) or bool(torch.any(torch.isnan(u)).item()):
+        raise ValueError("l and u must not contain NaN.")
+    if bool(torch.any(l > u).item()):
+        raise ValueError(
+            "Every lower bound must be less than or equal to its upper bound."
+        )
+    return P, q, A, l, u
+
+
 def _dense_tensor(value, name):
     if not torch.is_tensor(value):
         raise TypeError(f"{name} must be a Torch tensor.")
@@ -1252,6 +1448,23 @@ def _scale_data(P, q, A, passes):
     P_work = P
     A_work = A
     q_work = q.clone()
+    if (
+        FUSED_SCALING
+        and not torch_csc.FORCE_LEVEL_LOOP
+        and passes > 0
+        and isinstance(P, CSCMatrix)
+        and isinstance(A, CSCMatrix)
+        and torchScalingKernel.applies(P, q, A)
+        and _ruiz_sqrt is _SCALING_FUNCTIONS[0]
+        and _limit_scaling is _SCALING_FUNCTIONS[1]
+        and _cost_column_norm_sum is _SCALING_FUNCTIONS[2]
+        and _inf_norm is _SCALING_FUNCTIONS[3]
+    ):
+        fused = _scale_data_on_device(P, A, q_work.contiguous(), D, E, cost, passes)
+        if fused is not None:
+            return fused
+        # A launch failed: start again with the tensor operations.
+        D, E, q_work = torch.ones_like(D), torch.ones_like(E), q.clone()
     for _ in range(passes):
         # compute_inf_norm_cols_KKT: csc_col_norm_inf of the stored upper
         # triangle of P and of A, and csc_row_norm_inf of A.
@@ -1280,6 +1493,33 @@ def _scale_data(P, q, A, passes):
         q_work = cost_step * q_work
         cost = cost * cost_step
     return D, E, cost, P_work, A_work, q_work
+
+
+def _scale_data_on_device(P, A, q_work, D, E, cost, passes):
+    """The passes of ``_scale_data`` with the kernels of ``torchScalingKernel``.
+
+    ``q_work``, ``D`` and ``E`` are private buffers and are updated in place.
+    Returns what ``_scale_data`` returns, or ``None`` when a launch failed.
+    """
+
+    step = torchScalingKernel.Pass(P, A, q_work, D, E)
+    if not step.ready:
+        return None
+    P_values, A_values = P.values, A.values
+    count = q_work.new_tensor(P.shape[0])
+    for _ in range(passes):
+        scaled = step.run(P_values, A_values)
+        if scaled is None:
+            return None
+        P_values, A_values, cost_column_norms = scaled
+        # The cost step, with the statements of _scale_data.
+        average_p_norm = _cost_column_norm_sum(cost_column_norms) / count
+        q_norm = _limit_scaling(_inf_norm(q_work))
+        cost_step = _limit_scaling(torch.maximum(average_p_norm, q_norm)).reciprocal()
+        P_values = cost_step * P_values
+        q_work.mul_(cost_step)
+        cost = cost * cost_step
+    return D, E, cost, P.with_values(P_values), A.with_values(A_values), q_work
 
 
 def _scaling_for_problem(workspace, P, q, A, settings):
@@ -1472,6 +1712,37 @@ def _unscale_state(x, z, y, scaling):
     return D * x, z / E, (E * y) * cost.reciprocal()
 
 
+# The last (D, E, cost) whose reciprocals were taken, their versions, and the
+# reciprocals.  The scaling of a solve is fixed, so its info updates ask for
+# the same three reciprocals again and again.
+_INVERSES = None
+
+
+def _scaling_inverses(scaling):
+    """``D.reciprocal()``, ``E.reciprocal()``, ``cost.reciprocal()``.
+
+    Taken once for the same three tensor objects with unchanged contents and
+    returned again afterwards.  The callers do not modify the results.
+    """
+
+    global _INVERSES
+    D, E, cost = scaling["D"], scaling["E"], scaling["cost"]
+    versions = (D._version, E._version, cost._version)
+    kept = _INVERSES
+    if (
+        REUSE_SCALING_INVERSES
+        and kept is not None
+        and kept[0] is D
+        and kept[1] is E
+        and kept[2] is cost
+        and kept[3] == versions
+    ):
+        return kept[4]
+    inverses = (D.reciprocal(), E.reciprocal(), cost.reciprocal())
+    _INVERSES = (D, E, cost, versions, inverses)
+    return inverses
+
+
 def _equality_mask(l, u):
     return _constraint_types(l, u) == 1
 
@@ -1551,24 +1822,72 @@ def _compute_rho_estimate(
     return estimate.clamp(min=rho_min, max=1e6)
 
 
+class _KeptProducts:
+    """``work->Ax``, ``work->Px`` and ``work->Aty`` of one solve.
+
+    ``compute_prim_res`` stores ``A x`` and ``compute_dual_res`` stores ``P x``
+    and ``A' y`` (``auxil.c``).  The tolerances, the objective and the rho
+    estimate then read the stored vectors.  A product is computed here when it
+    is first asked for an iterate and returned unchanged while that iterate is
+    the same tensor with the same contents.
+    """
+
+    def __init__(self, P, A):
+        self.P, self.A = P, A
+        self._x = self._y = None
+
+    @staticmethod
+    def _same(kept, vector):
+        return (
+            kept is not None
+            and kept[0] is vector
+            and kept[1] == vector._version
+        )
+
+    def get(self, x, y):
+        """``(A x, P x, A' y)``."""
+
+        if not self._same(self._x, x):
+            self._x = (x, x._version, _matvec(self.A, x), _matvec(self.P, x))
+        if not self._same(self._y, y):
+            self._y = (y, y._version, _rmatvec(self.A, y))
+        return self._x[2], self._x[3], self._y[2]
+
+
 def _residuals(
-    P, q, A, x, z, y, eps_abs, eps_rel, *, scaling=None, return_normalizers=False
+    P, q, A, x, z, y, eps_abs, eps_rel, *, scaling=None, return_normalizers=False,
+    products=None,
 ):
-    Ax, Px, ATy = _matvec(A, x), _matvec(P, x), _rmatvec(A, y)
-    primal_vector, dual_vector = Ax - z, q + Px + ATy
+    Ax, Px, ATy = (
+        (_matvec(A, x), _matvec(P, x), _rmatvec(A, y)) if products is None else products
+    )
     Dinv = Einv = None
     cost_inverse = 1.0
     if scaling is not None:
         # auxil.c computes residuals in scaled coordinates, then rescales
         # the residual vectors. Unscaling x/y first changes cancellation.
-        Dinv, Einv = scaling["D"].reciprocal(), scaling["E"].reciprocal()
-        cost_inverse = scaling["cost"].reciprocal()
-        primal_vector, dual_vector = Einv * primal_vector, Dinv * dual_vector
-    primal = _inf_norm(primal_vector)
-    dual = cost_inverse * _inf_norm(dual_vector)
-    primal_normalizer, dual_normalizer = _termination_normalizers(
-        Ax, Px, ATy, q, z, Dinv, Einv, cost_inverse
-    )
+        Dinv, Einv, cost_inverse = _scaling_inverses(scaling)
+    norms = _compiled_info_norms(Ax, Px, ATy, q, z, Dinv, Einv)
+    on_device = None if norms is not None else _device_info_norms(Ax, Px, ATy, q, z, Dinv, Einv)
+    if norms is not None:
+        cost_factor = float(cost_inverse)
+        primal = _scalar(norms[0])
+        dual = _scalar(cost_factor * norms[1])
+        primal_normalizer = _scalar(max(norms[2], norms[3]))
+        dual_normalizer = _scalar(cost_factor * max(max(norms[4], norms[5]), norms[6]))
+    elif on_device is not None:
+        primal = on_device[0]
+        dual = cost_inverse * on_device[1]
+        primal_normalizer, dual_normalizer = _device_normalizers(on_device, cost_inverse)
+    else:
+        primal_vector, dual_vector = Ax - z, q + Px + ATy
+        if scaling is not None:
+            primal_vector, dual_vector = Einv * primal_vector, Dinv * dual_vector
+        primal = _inf_norm(primal_vector)
+        dual = cost_inverse * _inf_norm(dual_vector)
+        primal_normalizer, dual_normalizer = _termination_normalizers(
+            Ax, Px, ATy, q, z, Dinv, Einv, cost_inverse
+        )
     eps_primal = eps_abs + eps_rel * primal_normalizer
     eps_dual = eps_abs + eps_rel * dual_normalizer
     residuals = (primal, dual, eps_primal, eps_dual)
@@ -1578,6 +1897,15 @@ def _residuals(
 
 
 def _termination_normalizers(Ax, Px, ATy, q, z, Dinv, Einv, cost_inverse):
+    norms = _compiled_info_norms(Ax, Px, ATy, q, z, Dinv, Einv)
+    if norms is not None:
+        return (
+            _scalar(max(norms[2], norms[3])),
+            _scalar(float(cost_inverse) * max(max(norms[4], norms[5]), norms[6])),
+        )
+    on_device = _device_info_norms(Ax, Px, ATy, q, z, Dinv, Einv)
+    if on_device is not None:
+        return _device_normalizers(on_device, cost_inverse)
     if Dinv is not None:
         Ax, z = Einv * Ax, Einv * z
         Px, ATy, q = Dinv * Px, Dinv * ATy, Dinv * q
@@ -1595,8 +1923,22 @@ def _termination_normalizers(Ax, Px, ATy, q, z, Dinv, Einv, cost_inverse):
     return primal_normalizer, dual_normalizer
 
 
-def _residual_normalizers(P, q, A, x, z, y):
-    Ax, Px, ATy = _matvec(A, x), _matvec(P, x), _rmatvec(A, y)
+def _residual_normalizers(P, q, A, x, z, y, products=None):
+    Ax, Px, ATy = (
+        (_matvec(A, x), _matvec(P, x), _rmatvec(A, y)) if products is None else products
+    )
+    norms = _compiled_info_norms(Ax, Px, ATy, q, z, None, None)
+    if norms is not None:
+        return (
+            _scalar(max(norms[2], norms[3])),
+            _scalar(max(max(norms[4], norms[5]), norms[6])),
+        )
+    on_device = _device_info_norms(Ax, Px, ATy, q, z, None, None)
+    if on_device is not None:
+        return (
+            torch.maximum(on_device[2], on_device[3]),
+            torch.maximum(torch.maximum(on_device[4], on_device[5]), on_device[6]),
+        )
     return (
         torch.maximum(_inf_norm(Ax), _inf_norm(z)),
         torch.maximum(torch.maximum(_inf_norm(Px), _inf_norm(ATy)), _inf_norm(q)),
@@ -1609,12 +1951,38 @@ def _compute_obj_val_dual_gap(P, q, l, u, x, y, cost, eps_abs, eps_rel, *, Px=No
     User objective values stay unscaled. Both gap coordinate systems are
     returned so termination can select the source-requested one.
     """
-    quad_term = _dot(_matvec(P, x) if Px is None else Px, x)
-    lin_term = _dot(q, x)
-    projected = _project_polar_reccone(y, l, u)
-    deadzone = 1e-10 if y.dtype == torch.float32 else 1e-15
-    projected = torch.where(projected.abs() < deadzone, 0.0, projected)
-    sup_term = _signed_bound_support(l, u, projected)
+    if Px is None:
+        Px = _matvec(P, x)
+    arrays = _info_arrays((Px, q, x), (y, l, u))
+    if arrays is not None:
+        # The four sums over the entries by the compiled loops.  What follows
+        # combines them as scalars in the same tensor operations as before.
+        quad, lin, upper, lower = compiled_vector.objective_terms(
+            *arrays, _osqp_infinity(y) * 1e-4, 1e-15
+        )
+        quad_term, lin_term = _scalar(quad), _scalar(lin)
+        sup_term = _scalar(upper) + _scalar(lower)
+    else:
+        on_device = None
+        if (
+            FUSED_INFO
+            and not torch_csc.FORCE_LEVEL_LOOP
+            and torch_csc.ONE_LAUNCH_CHAIN
+            and _info_functions_unchanged()
+        ):
+            on_device = torchInfoKernel.objective_terms(
+                Px, q, x, y, l, u, _osqp_infinity(y) * 1e-4, 1e-15
+            )
+    if arrays is None and on_device is not None:
+        quad_term, lin_term = on_device[0], on_device[1]
+        sup_term = on_device[2] + on_device[3]
+    elif arrays is None:
+        quad_term = _dot(Px, x)
+        lin_term = _dot(q, x)
+        projected = _project_polar_reccone(y, l, u)
+        deadzone = 1e-10 if y.dtype == torch.float32 else 1e-15
+        projected = torch.where(projected.abs() < deadzone, 0.0, projected)
+        sup_term = _signed_bound_support(l, u, projected)
     max_term = _c_absval(quad_term)
     max_term = _c_max(max_term, _c_absval(lin_term))
     max_term = _c_max(max_term, _c_absval(sup_term))
@@ -1863,6 +2231,17 @@ def _seq_sum(values, dim=0, start=None):
         shape = list(values.shape)
         del shape[dim]
         return torch.zeros(shape, device=values.device, dtype=values.dtype)
+    if (
+        torch_csc.ONE_LAUNCH_CHAIN
+        and not torch_csc.FORCE_LEVEL_LOOP
+        and values.is_cuda
+        and values.dtype == torch.float64
+        and values.ndim == 1
+    ):
+        # One sum of a vector: the chain of additions as one launch.
+        total = torch_csc.chain_sum(values, start)
+        if total is not None:
+            return total
     if values.dtype == torch.float64 and (
         values.device.type == "cpu" or not torch_csc.FORCE_LEVEL_LOOP
     ):
@@ -1903,21 +2282,138 @@ def _rmatvec(A, y, start=None, subtract=False):
     return A.rmatvec(y, start=start, subtract=subtract)
 
 
+def _compiled_vector(value):
+    """Whether ``value`` is a float64 vector on the CPU that the compiled
+    ``vector.c`` loops can read."""
+
+    return (
+        compiled_vector is not None
+        and COMPILED_VECTOR_OPS
+        and torch.is_tensor(value)
+        and value.ndim == 1
+        and value.dtype == torch.float64
+        and value.device.type == "cpu"
+        and value.numel() > 0
+    )
+
+
 def _dot(a, b):
     """``OSQPVectorf_dot_prod``: ``dotprod += a[i] * b[i]`` in index order."""
 
+    if _compiled_vector(a) and _compiled_vector(b) and a.shape == b.shape:
+        return torch.tensor(
+            compiled_vector.dot_prod(
+                torch_csc.as_array(a),
+                torch_csc.as_array(b),
+            ),
+            dtype=torch.float64,
+        )
     return _seq_sum(a * b, dim=0)
 
 
 def _inf_norm(value):
     # OSQPVectorf_norm_inf starts at +0 and updates only on a strict >, so a
     # NaN entry never becomes the norm.  Same rule on every device and dtype.
+    if _compiled_vector(value):
+        return torch.tensor(
+            compiled_vector.norm_inf(torch_csc.as_array(value)),
+            dtype=torch.float64,
+        )
     if value.numel() == 0:
         return torch.zeros((), device=value.device, dtype=value.dtype)
     # torch.abs gives +0 for -0: the C result for an all-zero vector is its +0 start.
     magnitude = torch.abs(value)
     magnitude = torch.where(torch.isnan(magnitude), torch.zeros_like(magnitude), magnitude)
     return torch.amax(magnitude)
+
+
+def _scalar(value):
+    return torch.tensor(value, dtype=torch.float64)
+
+
+def _info_arrays(*groups):
+    """The vectors as float64 arrays for the compiled info functions, or ``None``.
+
+    Each group must be float64 vectors on the CPU of one length.  The compiled
+    functions apply only while the functions they stand for are the ones
+    defined in this module (a test may replace one to observe it).
+    """
+
+    if (
+        compiled_vector is None
+        or not COMPILED_INFO
+        or _inf_norm is not _INFO_FUNCTIONS[0]
+        or _dot is not _INFO_FUNCTIONS[1]
+        or _signed_bound_support is not _INFO_FUNCTIONS[2]
+        or _project_polar_reccone is not _INFO_FUNCTIONS[3]
+        or _c_max is not _INFO_FUNCTIONS[4]
+        or _c_absval is not _INFO_FUNCTIONS[5]
+    ):
+        return None
+    arrays = []
+    for group in groups:
+        length = None
+        for vector in group:
+            if (
+                not torch.is_tensor(vector)
+                or vector.ndim != 1
+                or vector.dtype != torch.float64
+                or vector.device.type != "cpu"
+            ):
+                return None
+            if length is None:
+                length = vector.numel()
+            elif vector.numel() != length:
+                return None
+            arrays.append(torch_csc.as_array(vector))
+    return arrays
+
+
+def _info_functions_unchanged():
+    return (
+        _inf_norm is _INFO_FUNCTIONS[0]
+        and _dot is _INFO_FUNCTIONS[1]
+        and _signed_bound_support is _INFO_FUNCTIONS[2]
+        and _project_polar_reccone is _INFO_FUNCTIONS[3]
+        and _c_max is _INFO_FUNCTIONS[4]
+        and _c_absval is _INFO_FUNCTIONS[5]
+    )
+
+
+def _device_info_norms(Ax, Px, ATy, q, z, Dinv, Einv):
+    """The seven norms of ``info_norms`` as one CUDA tensor, or ``None``."""
+
+    if not FUSED_INFO or torch_csc.FORCE_LEVEL_LOOP or not _info_functions_unchanged():
+        return None
+    return torchInfoKernel.info_norms(Ax, Px, ATy, q, z, Dinv, Einv)
+
+
+def _device_normalizers(norms, cost_inverse):
+    """``compute_prim_tol`` and ``compute_dual_tol`` from the seven norms, with
+    the tensor operations of ``_termination_normalizers``."""
+
+    return (
+        torch.maximum(norms[2], norms[3]),
+        cost_inverse * torch.maximum(torch.maximum(norms[4], norms[5]), norms[6]),
+    )
+
+
+def _compiled_info_norms(Ax, Px, ATy, q, z, Dinv, Einv):
+    """``info_norms`` of the compiled vector loops, or ``None`` when they do not apply."""
+
+    scaled = Dinv is not None
+    arrays = _info_arrays(
+        (Px, ATy, q) + ((Dinv,) if scaled else ()),
+        (Ax, z) + ((Einv,) if scaled else ()),
+    )
+    if arrays is None:
+        return None
+    if scaled:
+        px, aty, q_, dinv, ax, z_, einv = arrays
+    else:
+        px, aty, q_, ax, z_ = arrays
+        dinv, einv = q_, z_
+    return compiled_vector.info_norms(ax, px, aty, q_, z_, scaled, dinv, einv)
 
 
 def _limit_scaling(value):
@@ -2091,3 +2587,10 @@ def _polish_solution(
         }
     )
     return x_candidate, z_candidate, y_candidate, info
+
+
+# The functions that the compiled info functions stand for, as defined above.
+_SCALING_FUNCTIONS = (_ruiz_sqrt, _limit_scaling, _cost_column_norm_sum, _inf_norm)
+_INFO_FUNCTIONS = (
+    _inf_norm, _dot, _signed_bound_support, _project_polar_reccone, _c_max, _c_absval,
+)

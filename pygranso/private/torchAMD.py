@@ -39,6 +39,28 @@ _SIZEOF_INT = 8
 _UINT_MASK = (1 << 64) - 1
 
 
+# False keeps the Python functions below; the ordering is the same.
+COMPILED_AMD = True
+# Loading the compiled functions costs about half a second per process, and
+# the Python functions order a small matrix in milliseconds, so the compiled
+# ones are used from this order on.  The ordering does not depend on it.
+COMPILED_AMD_MIN_ORDER = 2000
+_COMPILED_MODULE = []
+
+
+def _compiled_module():
+    """``torchAMDCompiled``, or ``None`` without Numba.  Imported on first use,
+    because that module reads the source of this one."""
+
+    if not _COMPILED_MODULE:
+        try:
+            from pygranso.private import torchAMDCompiled
+        except ImportError:
+            torchAMDCompiled = None
+        _COMPILED_MODULE.append(torchAMDCompiled)
+    return _COMPILED_MODULE[0]
+
+
 def _flip(i):
     return -i - 2
 
@@ -1088,6 +1110,15 @@ def amd_order(n, Ap, Ai, stats=None):
 
     if n == 0:
         return AMD_OK, []           # n is 0 so there's nothing to do
+
+    if stats is None and COMPILED_AMD and n >= COMPILED_AMD_MIN_ORDER:
+        # The same functions compiled (torchAMDCompiled); None for the cases
+        # it leaves to the statements below.
+        compiled = _compiled_module()
+        if compiled is not None:
+            result = compiled.amd_order(n, Ap, Ai)
+            if result is not None:
+                return result
 
     Ap = [int(v) for v in Ap]
     Ai = [int(v) for v in Ai]
